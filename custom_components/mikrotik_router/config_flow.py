@@ -22,19 +22,30 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
+    CONF_AUTO_CLEANUP,
+    CONF_TRACKER_EXPIRY_DAYS,
+    DEFAULT_TRACKER_EXPIRY_DAYS,
     DOMAIN,
     CONF_TRACK_IFACE_CLIENTS,
     DEFAULT_TRACK_IFACE_CLIENTS,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
+    CONF_SYSTEM_STATS_ONLY,
+    DEFAULT_SYSTEM_STATS_ONLY,
+    CONF_SKIP_DYNAMIC_WIFI,
+    DEFAULT_SKIP_DYNAMIC_WIFI,
     CONF_DEVICE_TRACKER_SCAN_INTERVAL,
     DEFAULT_DEVICE_TRACKER_SCAN_INTERVAL,
     CONF_TRACK_HOSTS,
     DEFAULT_TRACK_HOSTS,
     CONF_SENSOR_PORT_TRACKER,
     DEFAULT_SENSOR_PORT_TRACKER,
+    CONF_SENSOR_PORT_SWITCH,
+    DEFAULT_SENSOR_PORT_SWITCH,
     CONF_SENSOR_PORT_TRAFFIC,
     DEFAULT_SENSOR_PORT_TRAFFIC,
+    CONF_SENSOR_WIRELESS_CLIENT_COUNT,
+    DEFAULT_SENSOR_WIRELESS_CLIENT_COUNT,
     CONF_SENSOR_CLIENT_TRAFFIC,
     DEFAULT_SENSOR_CLIENT_TRAFFIC,
     CONF_SENSOR_CLIENT_CAPTIVE,
@@ -155,7 +166,199 @@ def configured_instances(hass):
 # ---------------------------
 #   MikrotikControllerConfigFlow
 # ---------------------------
-class MikrotikControllerConfigFlow(ConfigFlow, domain=DOMAIN):
+class MikrotikMonitoringOptions:
+    """Share monitoring settings between setup and reconfiguration."""
+
+    async def async_step_basic_options(self, user_input=None):
+        """Manage the basic options."""
+        if user_input is not None:
+            self.options.update(user_input)
+            if self.options.get(CONF_SYSTEM_STATS_ONLY, DEFAULT_SYSTEM_STATS_ONLY):
+                return self._finish_monitoring_options()
+            return await self.async_step_sensor_select()
+
+        return self.async_show_form(
+            step_id="basic_options",
+            last_step=False,
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(
+                        CONF_SYSTEM_STATS_ONLY,
+                        default=self.options.get(
+                            CONF_SYSTEM_STATS_ONLY, DEFAULT_SYSTEM_STATS_ONLY
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_AUTO_CLEANUP,
+                        default=self.options.get(CONF_AUTO_CLEANUP, False),
+                    ): bool,
+                    vol.Optional(
+                        CONF_TRACKER_EXPIRY_DAYS,
+                        default=self.options.get(
+                            CONF_TRACKER_EXPIRY_DAYS, DEFAULT_TRACKER_EXPIRY_DAYS
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=365)),
+                    vol.Optional(
+                        CONF_SKIP_DYNAMIC_WIFI,
+                        default=self.options.get(
+                            CONF_SKIP_DYNAMIC_WIFI, DEFAULT_SKIP_DYNAMIC_WIFI
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SCAN_INTERVAL,
+                        default=self.options.get(
+                            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=10,
+                            max=600,
+                            step=1,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement=UnitOfTime.SECONDS,
+                        ),
+                    ),
+                    vol.Optional(
+                        CONF_DEVICE_TRACKER_SCAN_INTERVAL,
+                        default=self.options.get(
+                            CONF_DEVICE_TRACKER_SCAN_INTERVAL,
+                            DEFAULT_DEVICE_TRACKER_SCAN_INTERVAL,
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=10,
+                            max=600,
+                            step=1,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement=UnitOfTime.SECONDS,
+                        ),
+                    ),
+                    vol.Optional(
+                        CONF_TRACK_IFACE_CLIENTS,
+                        default=self.options.get(
+                            CONF_TRACK_IFACE_CLIENTS, DEFAULT_TRACK_IFACE_CLIENTS
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_TRACK_HOSTS_TIMEOUT,
+                        default=self.options.get(
+                            CONF_TRACK_HOSTS_TIMEOUT, DEFAULT_TRACK_HOST_TIMEOUT
+                        ),
+                    ): int,
+                }
+            ),
+        )
+
+    async def async_step_sensor_select(self, user_input=None):
+        """Manage the sensor select options."""
+        if user_input is not None:
+            self.options.update(user_input)
+            return self._finish_monitoring_options()
+
+        return self.async_show_form(
+            step_id="sensor_select",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(
+                        CONF_SENSOR_PORT_SWITCH,
+                        default=self.options.get(
+                            CONF_SENSOR_PORT_SWITCH, DEFAULT_SENSOR_PORT_SWITCH
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_PORT_TRACKER,
+                        default=self.options.get(
+                            CONF_SENSOR_PORT_TRACKER, DEFAULT_SENSOR_PORT_TRACKER
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_PORT_TRAFFIC,
+                        default=self.options.get(
+                            CONF_SENSOR_PORT_TRAFFIC, DEFAULT_SENSOR_PORT_TRAFFIC
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_TRACK_HOSTS,
+                        default=self.options.get(CONF_TRACK_HOSTS, DEFAULT_TRACK_HOSTS),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_WIRELESS_CLIENT_COUNT,
+                        default=self.options.get(
+                            CONF_SENSOR_WIRELESS_CLIENT_COUNT,
+                            DEFAULT_SENSOR_WIRELESS_CLIENT_COUNT,
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_CLIENT_TRAFFIC,
+                        default=self.options.get(
+                            CONF_SENSOR_CLIENT_TRAFFIC, DEFAULT_SENSOR_CLIENT_TRAFFIC
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_CLIENT_CAPTIVE,
+                        default=self.options.get(
+                            CONF_SENSOR_CLIENT_CAPTIVE, DEFAULT_SENSOR_CLIENT_CAPTIVE
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_SIMPLE_QUEUES,
+                        default=self.options.get(
+                            CONF_SENSOR_SIMPLE_QUEUES, DEFAULT_SENSOR_SIMPLE_QUEUES
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_NAT,
+                        default=self.options.get(CONF_SENSOR_NAT, DEFAULT_SENSOR_NAT),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_MANGLE,
+                        default=self.options.get(
+                            CONF_SENSOR_MANGLE, DEFAULT_SENSOR_MANGLE
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_FILTER,
+                        default=self.options.get(
+                            CONF_SENSOR_FILTER, DEFAULT_SENSOR_FILTER
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_KIDCONTROL,
+                        default=self.options.get(
+                            CONF_SENSOR_KIDCONTROL, DEFAULT_SENSOR_KIDCONTROL
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_NETWATCH_TRACKER,
+                        default=self.options.get(
+                            CONF_SENSOR_NETWATCH_TRACKER,
+                            DEFAULT_SENSOR_NETWATCH_TRACKER,
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_PPP,
+                        default=self.options.get(CONF_SENSOR_PPP, DEFAULT_SENSOR_PPP),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_SCRIPTS,
+                        default=self.options.get(
+                            CONF_SENSOR_SCRIPTS, DEFAULT_SENSOR_SCRIPTS
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_SENSOR_ENVIRONMENT,
+                        default=self.options.get(
+                            CONF_SENSOR_ENVIRONMENT, DEFAULT_SENSOR_ENVIRONMENT
+                        ),
+                    ): bool,
+                },
+            ),
+        )
+
+
+class MikrotikControllerConfigFlow(
+    MikrotikMonitoringOptions, ConfigFlow, domain=DOMAIN
+):
     """MikrotikControllerConfigFlow class"""
 
     VERSION = 3
@@ -194,9 +397,9 @@ class MikrotikControllerConfigFlow(ConfigFlow, domain=DOMAIN):
 
             # Save instance
             if not errors:
-                return self.async_create_entry(
-                    title=user_input[CONF_NAME], data=user_input
-                )
+                self._connection_data = user_input
+                self.options = {}
+                return await self.async_step_basic_options()
 
             return self._show_config_form(user_input=user_input, errors=errors)
 
@@ -310,6 +513,14 @@ class MikrotikControllerConfigFlow(ConfigFlow, domain=DOMAIN):
             unique_id=unique_id,
         )
 
+    def _finish_monitoring_options(self):
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=self._connection_data[CONF_NAME],
+            data=self._connection_data,
+            options=self.options,
+        )
+
     # ---------------------------
     #   _show_config_form
     # ---------------------------
@@ -362,7 +573,7 @@ class MikrotikControllerConfigFlow(ConfigFlow, domain=DOMAIN):
 # ---------------------------
 #   MikrotikControllerOptionsFlowHandler
 # ---------------------------
-class MikrotikControllerOptionsFlowHandler(OptionsFlow):
+class MikrotikControllerOptionsFlowHandler(MikrotikMonitoringOptions, OptionsFlow):
     """Handle options.
 
     Do not override ``__init__`` or assign ``config_entry``; Home Assistant sets
@@ -374,157 +585,5 @@ class MikrotikControllerOptionsFlowHandler(OptionsFlow):
         self.options = dict(self.config_entry.options)
         return await self.async_step_basic_options(user_input)
 
-    async def async_step_basic_options(self, user_input=None):
-        """Manage the basic options options."""
-        if user_input is not None:
-            self.options.update(user_input)
-            return await self.async_step_sensor_select()
-
-        return self.async_show_form(
-            step_id="basic_options",
-            last_step=False,
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=self.config_entry.options.get(
-                            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-                        ),
-                    ): selector.NumberSelector(
-                        selector.NumberSelectorConfig(
-                            min=10,
-                            max=600,
-                            step=1,
-                            mode=selector.NumberSelectorMode.BOX,
-                            unit_of_measurement=UnitOfTime.SECONDS,
-                        ),
-                    ),
-                    vol.Optional(
-                        CONF_DEVICE_TRACKER_SCAN_INTERVAL,
-                        default=self.config_entry.options.get(
-                            CONF_DEVICE_TRACKER_SCAN_INTERVAL,
-                            DEFAULT_DEVICE_TRACKER_SCAN_INTERVAL,
-                        ),
-                    ): selector.NumberSelector(
-                        selector.NumberSelectorConfig(
-                            min=10,
-                            max=600,
-                            step=1,
-                            mode=selector.NumberSelectorMode.BOX,
-                            unit_of_measurement=UnitOfTime.SECONDS,
-                        ),
-                    ),
-                    vol.Optional(
-                        CONF_TRACK_IFACE_CLIENTS,
-                        default=self.config_entry.options.get(
-                            CONF_TRACK_IFACE_CLIENTS, DEFAULT_TRACK_IFACE_CLIENTS
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_TRACK_HOSTS_TIMEOUT,
-                        default=self.config_entry.options.get(
-                            CONF_TRACK_HOSTS_TIMEOUT, DEFAULT_TRACK_HOST_TIMEOUT
-                        ),
-                    ): int,
-                }
-            ),
-        )
-
-    async def async_step_sensor_select(self, user_input=None):
-        """Manage the sensor select options."""
-        if user_input is not None:
-            self.options.update(user_input)
-            return self.async_create_entry(title="", data=self.options)
-
-        return self.async_show_form(
-            step_id="sensor_select",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_SENSOR_PORT_TRACKER,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_PORT_TRACKER, DEFAULT_SENSOR_PORT_TRACKER
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_PORT_TRAFFIC,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_PORT_TRAFFIC, DEFAULT_SENSOR_PORT_TRAFFIC
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_TRACK_HOSTS,
-                        default=self.config_entry.options.get(
-                            CONF_TRACK_HOSTS, DEFAULT_TRACK_HOSTS
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_CLIENT_TRAFFIC,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_CLIENT_TRAFFIC, DEFAULT_SENSOR_CLIENT_TRAFFIC
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_CLIENT_CAPTIVE,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_CLIENT_CAPTIVE, DEFAULT_SENSOR_CLIENT_CAPTIVE
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_SIMPLE_QUEUES,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_SIMPLE_QUEUES, DEFAULT_SENSOR_SIMPLE_QUEUES
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_NAT,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_NAT, DEFAULT_SENSOR_NAT
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_MANGLE,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_MANGLE, DEFAULT_SENSOR_MANGLE
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_FILTER,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_FILTER, DEFAULT_SENSOR_FILTER
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_KIDCONTROL,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_KIDCONTROL, DEFAULT_SENSOR_KIDCONTROL
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_NETWATCH_TRACKER,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_NETWATCH_TRACKER,
-                            DEFAULT_SENSOR_NETWATCH_TRACKER,
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_PPP,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_PPP, DEFAULT_SENSOR_PPP
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_SCRIPTS,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_SCRIPTS, DEFAULT_SENSOR_SCRIPTS
-                        ),
-                    ): bool,
-                    vol.Optional(
-                        CONF_SENSOR_ENVIRONMENT,
-                        default=self.config_entry.options.get(
-                            CONF_SENSOR_ENVIRONMENT, DEFAULT_SENSOR_ENVIRONMENT
-                        ),
-                    ): bool,
-                },
-            ),
-        )
+    def _finish_monitoring_options(self):
+        return self.async_create_entry(title="", data=self.options)

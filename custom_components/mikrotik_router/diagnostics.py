@@ -214,7 +214,9 @@ async def async_get_config_entry_diagnostics(
         "data": _redact_runtime_data(
             data_coordinator.data, mac_addresses, redacted_keys
         ),
-        "tracker": _redact_runtime_data(
-            tracker_coordinator.data, mac_addresses, redacted_keys
+        "tracker": (
+            _redact_runtime_data(tracker_coordinator.data, mac_addresses, redacted_keys)
+            if tracker_coordinator is not None
+            else None
         ),
     }

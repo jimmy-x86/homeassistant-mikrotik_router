@@ -1,1 +1,11 @@
 ---
+preview_stale_cleanup:
+  name: Preview stale MikroTik cleanup
+  description: Show missing interface entities and empty devices for review.
+  fields:
+    config_entry_id:
+      name: Router configuration entry
+      required: true
+      selector:
+        config_entry:
+          integration: mikrotik_router

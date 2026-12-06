@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+from collections import deque
 from time import monotonic
 
 import pytz
@@ -15,13 +16,17 @@ from ipaddress import ip_address, IPv4Network
 from mac_vendor_lookup import AsyncMacLookup
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import entity_registry
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.dt import utcnow
+from homeassistant.util import slugify
 
 from .helper import parse_routeros_major_minor
+from .cleanup import REQUIRED_INVENTORIES
+from .automatic_cleanup import AutomaticCleanup
 
 
 from homeassistant.const import (
@@ -32,20 +37,31 @@ from homeassistant.const import (
     CONF_PASSWORD,
     CONF_SSL,
     CONF_VERIFY_SSL,
+    Platform,
 )
 
 from .const import (
+    CONF_AUTO_CLEANUP,
     DOMAIN,
+    PLATFORMS,
     CONF_TRACK_IFACE_CLIENTS,
     DEFAULT_TRACK_IFACE_CLIENTS,
     CONF_TRACK_HOSTS,
     DEFAULT_TRACK_HOSTS,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
+    CONF_SYSTEM_STATS_ONLY,
+    DEFAULT_SYSTEM_STATS_ONLY,
     CONF_DEVICE_TRACKER_SCAN_INTERVAL,
     DEFAULT_DEVICE_TRACKER_SCAN_INTERVAL,
+    CONF_SENSOR_PORT_SWITCH,
+    DEFAULT_SENSOR_PORT_SWITCH,
+    CONF_SENSOR_PORT_TRACKER,
+    DEFAULT_SENSOR_PORT_TRACKER,
     CONF_SENSOR_PORT_TRAFFIC,
     DEFAULT_SENSOR_PORT_TRAFFIC,
+    CONF_SENSOR_WIRELESS_CLIENT_COUNT,
+    DEFAULT_SENSOR_WIRELESS_CLIENT_COUNT,
     CONF_SENSOR_CLIENT_TRAFFIC,
     DEFAULT_SENSOR_CLIENT_TRAFFIC,
     CONF_SENSOR_CLIENT_CAPTIVE,
@@ -105,7 +121,19 @@ class MikrotikData:
     """Data for the mikrotik integration."""
 
     data_coordinator: MikrotikCoordinator
-    tracker_coordinator: MikrotikTrackerCoordinator
+    tracker_coordinator: MikrotikTrackerCoordinator | None
+
+    @property
+    def platforms(self) -> tuple[Platform, ...]:
+        """Return the platforms used by this loaded config entry."""
+        if self.data_coordinator.system_stats_only:
+            return (Platform.SENSOR, Platform.UPDATE)
+        return tuple(
+            platform
+            for platform in PLATFORMS
+            if platform != Platform.DEVICE_TRACKER
+            or self.tracker_coordinator is not None
+        )
 
 
 type MikrotikConfigEntry = ConfigEntry[MikrotikData]
@@ -195,6 +223,9 @@ class MikrotikTrackerCoordinator(DataUpdateCoordinator[None]):
                     )
                 )
 
+                if self.api.connected():
+                    self.coordinator.ds["host"][uid]["presence_probed"] = True
+
             # Update last seen
             if self.coordinator.ds["host"][uid]["available"]:
                 self.coordinator.ds["host"][uid]["last-seen"] = utcnow()
@@ -266,6 +297,11 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
             "gps": {},
             "netwatch": {},
         }
+        self.system_stats_only = config_entry.options.get(
+            CONF_SYSTEM_STATS_ONLY, DEFAULT_SYSTEM_STATS_ONLY
+        )
+        if not self.system_stats_only:
+            self.ds["resource"]["captive_authorized"] = 0
 
         self.notified_flags = []
 
@@ -304,7 +340,29 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
 
         self.last_hwinfo_update = datetime(1970, 1, 1)
         self.interface_traffic_last_run = None
+        self.ethernet_batch_unsupported = False
         self.rebootcheck = 0
+        self._firmware_checks_started = False
+        self._firmware_due = False
+        self._firmware_task = None
+        self.interface_inventories = deque(maxlen=REQUIRED_INVENTORIES)
+        self._interface_inventory: set[str] | None = None
+        self._auto_cleanup = (
+            AutomaticCleanup(self)
+            if config_entry.options.get(CONF_AUTO_CLEANUP, False)
+            else None
+        )
+        self._client_inventory: set[str] | None = None
+
+    @property
+    def option_monitor_interfaces(self) -> bool:
+        """Return whether any enabled entity uses interface data."""
+        options = self.config_entry.options
+        return (
+            options.get(CONF_SENSOR_PORT_SWITCH, DEFAULT_SENSOR_PORT_SWITCH)
+            or options.get(CONF_SENSOR_PORT_TRACKER, DEFAULT_SENSOR_PORT_TRACKER)
+            or self.option_sensor_port_traffic
+        )
 
     # ---------------------------
     #   option_track_iface_clients
@@ -598,76 +656,179 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
     # ---------------------------
     async def _async_update_data(self):
         """Update Mikrotik data"""
+        self._interface_inventory = None
+        self._client_inventory = (
+            set()
+            if self._auto_cleanup
+            and not self.system_stats_only
+            and self.option_track_network_hosts
+            else None
+        )
+        try:
+            data = await self._async_poll()
+        except BaseException:
+            self.interface_inventories.clear()
+            if self._auto_cleanup:
+                self._auto_cleanup.pause()
+            raise
+
+        if self._interface_inventory is None:
+            self.interface_inventories.clear()
+        else:
+            self.interface_inventories.append(self._interface_inventory)
+        if self._firmware_checks_started:
+            self._schedule_firmware_check()
+        if self._auto_cleanup:
+            try:
+                await self._auto_cleanup.async_observe(self._client_inventory)
+                await self._auto_cleanup.async_remove_candidates()
+            except Exception:
+                _LOGGER.warning(
+                    "Automatic cleanup skipped because its checks did not complete"
+                )
+        return data
+
+    def _query_client_inventory(self, path: str, *, optional: bool = False):
+        """Record MACs from a fresh, complete source for cleanup evidence."""
+        if self._client_inventory is None:
+            return self.api.query(path, ignore_trap=optional)
+        rows = self.api.query(
+            path, ignore_trap=optional, preserve_empty=True, missing_is_empty=optional
+        )
+        if rows is None:
+            self._client_inventory = None
+            return None
+        for row in rows:
+            address = row.get("mac-address")
+            if not isinstance(address, str) or not re.fullmatch(
+                r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", address, re.I
+            ):
+                if path == "/ip/arp" and row.get("complete") is False:
+                    continue
+                self._client_inventory = None
+                break
+            self._client_inventory.add(slugify(address.lower()))
+            active = row.get("active-mac-address")
+            if isinstance(active, str) and re.fullmatch(
+                r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", active, re.I
+            ):
+                self._client_inventory.add(slugify(active.lower()))
+        return rows
+
+    async def _async_poll(self):
+        """Read the RouterOS data used by the enabled features."""
+        poll_interfaces = not self.system_stats_only and self.option_monitor_interfaces
+        poll_interface_clients = poll_interfaces and self.option_track_iface_clients
+        poll_hosts = not self.system_stats_only and (
+            self.option_track_network_hosts or self.option_sensor_client_traffic
+        )
+        count_wireless_clients = self.config_entry.options.get(
+            CONF_SENSOR_WIRELESS_CLIENT_COUNT, DEFAULT_SENSOR_WIRELESS_CLIENT_COUNT
+        )
+        poll_client_addresses = poll_hosts or poll_interface_clients
+        poll_wireless_clients = poll_hosts or count_wireless_clients
+
+        if not self.api.connected() and not await self.hass.async_add_executor_job(
+            self.api.connection_check
+        ):
+            self._raise_connection_error()
+
         delta = datetime.now().replace(microsecond=0) - self.last_hwinfo_update
-        if self.api.has_reconnected() or delta.total_seconds() > 60 * 60 * 4:
+        refresh_hwinfo = (
+            self.api.has_reconnected() or delta.total_seconds() > 60 * 60 * 4
+        )
+        if refresh_hwinfo and not self.system_stats_only:
             await self.hass.async_add_executor_job(self.get_access)
+            if not self.api.connected():
+                self._raise_connection_error()
 
-            if self.api.connected():
-                await self.hass.async_add_executor_job(self.get_firmware_update)
+        await self.hass.async_add_executor_job(self.get_system_resource)
 
-            if self.api.connected():
-                await self.hass.async_add_executor_job(self.get_system_resource)
-
-            if self.api.connected():
+        if refresh_hwinfo:
+            if self.api.connected() and not self.system_stats_only:
                 await self.hass.async_add_executor_job(self.get_capabilities)
 
             if self.api.connected():
                 await self.hass.async_add_executor_job(self.get_system_routerboard)
 
-            if self.api.connected() and self.option_sensor_scripts:
-                await self.hass.async_add_executor_job(self.get_script)
+            if not self.system_stats_only:
+                if self.api.connected() and self.option_sensor_scripts:
+                    await self.hass.async_add_executor_job(self.get_script)
 
-            if self.api.connected():
-                await self.hass.async_add_executor_job(self.get_dhcp_network)
+                if (
+                    self.api.connected()
+                    and self.option_sensor_client_traffic
+                    and 0 < self.major_fw_version < 7
+                ):
+                    await self.hass.async_add_executor_job(self.get_dhcp_network)
 
-            if self.api.connected():
-                await self.hass.async_add_executor_job(self.get_dns)
+                if self.api.connected() and poll_hosts:
+                    await self.hass.async_add_executor_job(self.get_dns)
 
             if not self.api.connected():
                 self._raise_connection_error()
 
-            if self.api.connected():
-                self.last_hwinfo_update = datetime.now().replace(microsecond=0)
-
-        await self.hass.async_add_executor_job(self.get_system_resource)
-
-        # if self.api.connected() and "available" not in self.ds["fw-update"]:
-        #     await self.hass.async_add_executor_job(self.get_firmware_update)
+            self.last_hwinfo_update = datetime.now().replace(microsecond=0)
+            self._firmware_due = True
 
         if self.api.connected():
             await self.hass.async_add_executor_job(self.get_system_health)
 
-        if self.api.connected():
+        if self.system_stats_only:
+            if not self.api.connected():
+                self._raise_connection_error()
+            return self.ds
+
+        if self.api.connected() and poll_client_addresses:
             await self.hass.async_add_executor_job(self.get_dhcp_client)
 
-        if self.api.connected():
-            await self.hass.async_add_executor_job(self.get_interface)
+        if self.api.connected() and poll_interfaces:
+            self._interface_inventory = await self.hass.async_add_executor_job(
+                self.get_interface
+            )
 
-        if self.api.connected() and not self.ds["host_hass"]:
+        if (
+            self.api.connected()
+            and self.option_track_network_hosts
+            and not self.host_hass_recovered
+        ):
             await self.async_get_host_hass()
 
-        if self.api.connected() and self.support_capsman:
+        if self.api.connected() and poll_wireless_clients and self.support_capsman:
             await self.hass.async_add_executor_job(self.get_capsman_hosts)
 
-        if self.api.connected() and self.support_wireless:
+        if (
+            self.api.connected()
+            and self.support_wireless
+            and any(row["type"] == "wlan" for row in self.ds["interface"].values())
+        ):
             await self.hass.async_add_executor_job(self.get_wireless)
 
-        if self.api.connected() and self.support_wireless:
+        if self.api.connected() and poll_wireless_clients and self.support_wireless:
             await self.hass.async_add_executor_job(self.get_wireless_hosts)
 
-        if self.api.connected():
-            await self.hass.async_add_executor_job(self.get_bridge)
+        if poll_client_addresses:
+            if self.api.connected():
+                await self.hass.async_add_executor_job(self.get_bridge)
 
-        if self.api.connected():
-            await self.hass.async_add_executor_job(self.get_arp)
+            if self.api.connected():
+                await self.hass.async_add_executor_job(self.get_arp)
 
-        if self.api.connected():
+        if self.api.connected() and poll_hosts:
             await self.hass.async_add_executor_job(self.get_dhcp)
+            if self.api.connected():
+                await self.async_process_host()
+        elif self.api.connected() and count_wireless_clients:
+            self.ds["resource"]["clients_wireless"] = len(
+                self.ds["capsman_hosts"].keys()
+                | {
+                    mac
+                    for mac, host in self.ds["wireless_hosts"].items()
+                    if not host["ap"]
+                }
+            )
 
-        if self.api.connected():
-            await self.async_process_host()
-
-        if self.api.connected():
+        if self.api.connected() and poll_interfaces:
             await self.hass.async_add_executor_job(self.process_interface_client)
 
         if self.api.connected() and self.option_sensor_nat:
@@ -731,11 +892,12 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
     # ---------------------------
     #   get_access
     # ---------------------------
-    def get_access(self) -> None:
-        """Get access rights from Mikrotik"""
+    def get_access(self, api: MikrotikAPI | None = None) -> None:
+        """Get access rights using the supplied session or the polling session."""
+        api = api or self.api
         tmp_user = parse_api(
             data={},
-            source=self.api.query("/user"),
+            source=api.query("/user"),
             key="name",
             vals=[
                 {"name": "name"},
@@ -745,7 +907,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
 
         tmp_group = parse_api(
             data={},
-            source=self.api.query("/user/group"),
+            source=api.query("/user/group"),
             key="name",
             vals=[
                 {"name": "name"},
@@ -778,12 +940,13 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
     # ---------------------------
     #   get_interface
     # ---------------------------
-    def get_interface(self) -> None:
+    def get_interface(self) -> set[str] | None:
         """Get all interfaces data from Mikrotik"""
         interface_traffic_current_run = monotonic()
+        source = self.api.query("/interface")
         self.ds["interface"] = parse_api(
             data=self.ds["interface"],
-            source=self.api.query("/interface"),
+            source=source,
             key="default-name",
             key_secondary="name",
             vals=[
@@ -791,6 +954,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
                 {"name": ".id"},
                 {"name": "name", "default_val": "default-name"},
                 {"name": "type", "default": "unknown"},
+                {"name": "dynamic", "type": "bool"},
                 {"name": "running", "type": "bool"},
                 {
                     "name": "enabled",
@@ -860,100 +1024,25 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
                 self.ds["interface"][uid]["tx-total"] = current_tx
                 self.ds["interface"][uid]["rx-total"] = current_rx
 
-        self.ds["interface"] = parse_api(
-            data=self.ds["interface"],
-            source=self.api.query("/interface/ethernet"),
-            key="default-name",
-            key_secondary="name",
-            vals=[
-                {"name": "default-name"},
-                {"name": "name", "default_val": "default-name"},
-                {"name": "poe-out", "default": "N/A"},
-                {"name": "sfp-shutdown-temperature", "default": 0},
-            ],
-            skip=[
-                {"name": "type", "value": "bridge"},
-                {"name": "type", "value": "ppp-in"},
-                {"name": "type", "value": "pptp-in"},
-                {"name": "type", "value": "sstp-in"},
-                {"name": "type", "value": "l2tp-in"},
-                {"name": "type", "value": "pppoe-in"},
-                {"name": "type", "value": "ovpn-in"},
-            ],
-        )
-
-        # Udpate virtual interfaces
-        bonding = False
-        for uid, vals in self.ds["interface"].items():
-            if self.ds["interface"][uid]["type"] == "bond":
-                bonding = True
-
-            self.ds["interface"][uid]["comment"] = str(
-                self.ds["interface"][uid]["comment"]
-            )
-
+        for vals in self.ds["interface"].values():
+            vals["comment"] = str(vals["comment"])
             if vals["default-name"] == "":
-                self.ds["interface"][uid]["default-name"] = vals["name"]
-                self.ds["interface"][uid][
-                    "port-mac-address"
-                ] = f"{vals['port-mac-address']}-{vals['name']}"
+                vals["default-name"] = vals["name"]
+                vals["port-mac-address"] = f"{vals['port-mac-address']}-{vals['name']}"
 
-            if self.ds["interface"][uid]["type"] == "ether":
-                if (
-                    "sfp-shutdown-temperature" in vals
-                    and vals["sfp-shutdown-temperature"] != ""
-                ):
-                    self.ds["interface"] = parse_api(
-                        data=self.ds["interface"],
-                        source=self.api.query(
-                            "/interface/ethernet",
-                            command="monitor",
-                            args={".id": vals[".id"], "once": True},
-                        ),
-                        key_search="name",
-                        vals=[
-                            {"name": "status", "default": "unknown"},
-                            {"name": "auto-negotiation", "default": "unknown"},
-                            {"name": "rate", "default": "unknown"},
-                            {"name": "full-duplex", "default": "unknown"},
-                            {"name": "advertising", "default": "unknown"},
-                            {"name": "link-partner-advertising", "default": "unknown"},
-                            {"name": "sfp-temperature", "default": 0},
-                            {"name": "sfp-supply-voltage", "default": "unknown"},
-                            {"name": "sfp-module-present", "default": "unknown"},
-                            {"name": "sfp-tx-bias-current", "default": "unknown"},
-                            {"name": "sfp-tx-power", "default": "unknown"},
-                            {"name": "sfp-rx-power", "default": "unknown"},
-                            {"name": "sfp-rx-loss", "default": "unknown"},
-                            {"name": "sfp-tx-fault", "default": "unknown"},
-                            {"name": "sfp-type", "default": "unknown"},
-                            {"name": "sfp-connector-type", "default": "unknown"},
-                            {"name": "sfp-vendor-name", "default": "unknown"},
-                            {"name": "sfp-vendor-part-number", "default": "unknown"},
-                            {"name": "sfp-vendor-revision", "default": "unknown"},
-                            {"name": "sfp-vendor-serial", "default": "unknown"},
-                            {"name": "sfp-manufacturing-date", "default": "unknown"},
-                            {"name": "eeprom-checksum", "default": "unknown"},
-                        ],
-                    )
-                else:
-                    self.ds["interface"] = parse_api(
-                        data=self.ds["interface"],
-                        source=self.api.query(
-                            "/interface/ethernet",
-                            command="monitor",
-                            args={".id": vals[".id"], "once": True},
-                        ),
-                        key_search="name",
-                        vals=[
-                            {"name": "status", "default": "unknown"},
-                            {"name": "rate", "default": "unknown"},
-                            {"name": "full-duplex", "default": "unknown"},
-                            {"name": "auto-negotiation", "default": "unknown"},
-                        ],
-                    )
+        ethernet_ports = {
+            vals["name"]: vals
+            for vals in self.ds["interface"].values()
+            if vals["type"] == "ether"
+        }
+        if self.api.connected() and ethernet_ports:
+            self.get_ethernet_details(ethernet_ports)
 
-        if bonding:
+        if (
+            self.api.connected()
+            and self.option_track_iface_clients
+            and any(vals["type"] == "bond" for vals in self.ds["interface"].values())
+        ):
             self.ds["bonding"] = parse_api(
                 data={},
                 source=self.api.query("/interface/bonding"),
@@ -972,6 +1061,108 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
                     self.ds["bonding_slaves"][tmp] = vals
                     self.ds["bonding_slaves"][tmp]["master"] = uid
 
+        if source and all(
+            isinstance(row.get("name"), str) and row["name"] for row in source
+        ):
+            return {
+                slugify(value.lower())
+                for row in source
+                for value in (row["name"], row.get("default-name"))
+                if isinstance(value, str) and value
+            }
+        return None
+
+    def get_ethernet_details(self, ports: dict) -> None:
+        """Read PoE configuration and monitor Ethernet ports in one batch."""
+        ethernet_config = self.api.query("/interface/ethernet")
+        if not self.api.connected():
+            return
+
+        parse_api(
+            data=self.ds["interface"],
+            source=ethernet_config,
+            key_search="name",
+            vals=[
+                {"name": "poe-out", "default": "N/A"},
+                {"name": "sfp-shutdown-temperature", "default": 0},
+            ],
+        )
+
+        monitor_rows = []
+        if len(ports) > 1 and not self.ethernet_batch_unsupported:
+            monitor_rows = (
+                self.api.query(
+                    "/interface/ethernet",
+                    command="monitor",
+                    args={
+                        "numbers": ",".join(port[".id"] for port in ports.values()),
+                        "once": True,
+                    },
+                    ignore_trap=True,
+                )
+                or []
+            )
+            if not monitor_rows and self.api.connected():
+                self.ethernet_batch_unsupported = True
+
+        monitored = {row.get("name") for row in monitor_rows}
+        for name, port in ports.items():
+            if not self.api.connected():
+                break
+            if name in monitored:
+                continue
+            monitor_rows.extend(
+                self.api.query(
+                    "/interface/ethernet",
+                    command="monitor",
+                    args={".id": port[".id"], "once": True},
+                    ignore_trap=True,
+                )
+                or []
+            )
+
+        parse_api(
+            data=self.ds["interface"],
+            source=monitor_rows,
+            key_search="name",
+            vals=[
+                {"name": "status", "default": "unknown"},
+                {"name": "auto-negotiation", "default": "unknown"},
+                {"name": "rate", "default": "unknown"},
+                {"name": "full-duplex", "default": "unknown"},
+            ],
+        )
+        parse_api(
+            data=self.ds["interface"],
+            source=[
+                row
+                for row in monitor_rows
+                if ports.get(row.get("name"), {}).get("sfp-shutdown-temperature", "")
+                != ""
+            ],
+            key_search="name",
+            vals=[
+                {"name": "advertising", "default": "unknown"},
+                {"name": "link-partner-advertising", "default": "unknown"},
+                {"name": "sfp-temperature", "default": 0},
+                {"name": "sfp-supply-voltage", "default": "unknown"},
+                {"name": "sfp-module-present", "default": "unknown"},
+                {"name": "sfp-tx-bias-current", "default": "unknown"},
+                {"name": "sfp-tx-power", "default": "unknown"},
+                {"name": "sfp-rx-power", "default": "unknown"},
+                {"name": "sfp-rx-loss", "default": "unknown"},
+                {"name": "sfp-tx-fault", "default": "unknown"},
+                {"name": "sfp-type", "default": "unknown"},
+                {"name": "sfp-connector-type", "default": "unknown"},
+                {"name": "sfp-vendor-name", "default": "unknown"},
+                {"name": "sfp-vendor-part-number", "default": "unknown"},
+                {"name": "sfp-vendor-revision", "default": "unknown"},
+                {"name": "sfp-vendor-serial", "default": "unknown"},
+                {"name": "sfp-manufacturing-date", "default": "unknown"},
+                {"name": "eeprom-checksum", "default": "unknown"},
+            ],
+        )
+
     # ---------------------------
     #   get_bridge
     # ---------------------------
@@ -979,7 +1170,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
         """Get system resources data from Mikrotik"""
         self.ds["bridge_host"] = parse_api(
             data=self.ds["bridge_host"],
-            source=self.api.query("/interface/bridge/host"),
+            source=self._query_client_inventory("/interface/bridge/host"),
             key="mac-address",
             vals=[
                 {"name": "mac-address"},
@@ -1009,39 +1200,27 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
                 self.ds["interface"][uid]["client-mac-address"] = "disabled"
             return
 
-        for uid, vals in self.ds["interface"].items():
-            self.ds["interface"][uid]["client-ip-address"] = ""
-            self.ds["interface"][uid]["client-mac-address"] = ""
-            for arp_uid, arp_vals in self.ds["arp"].items():
-                if arp_vals["interface"] != vals["name"] and not (
-                    vals["name"] in self.ds["bonding_slaves"]
-                    and self.ds["bonding_slaves"][vals["name"]]["master"]
-                    == arp_vals["interface"]
-                ):
-                    continue
+        clients_by_interface = {}
+        for client in self.ds["arp"].values():
+            clients_by_interface.setdefault(client["interface"], []).append(client)
 
-                if self.ds["interface"][uid]["client-ip-address"] == "":
-                    self.ds["interface"][uid]["client-ip-address"] = arp_vals["address"]
-                else:
-                    self.ds["interface"][uid]["client-ip-address"] = "multiple"
+        for port in self.ds["interface"].values():
+            name = port["name"]
+            clients = clients_by_interface.get(name, [])
+            master = self.ds["bonding_slaves"].get(name, {}).get("master")
+            if master is not None and master != name:
+                clients = clients + clients_by_interface.get(master, [])
 
-                if self.ds["interface"][uid]["client-mac-address"] == "":
-                    self.ds["interface"][uid]["client-mac-address"] = arp_vals[
-                        "mac-address"
-                    ]
-                else:
-                    self.ds["interface"][uid]["client-mac-address"] = "multiple"
-
-            if self.ds["interface"][uid]["client-ip-address"] == "":
-                if self.ds["interface"][uid]["name"] in self.ds["dhcp-client"]:
-                    self.ds["interface"][uid]["client-ip-address"] = self.ds[
-                        "dhcp-client"
-                    ][self.ds["interface"][uid]["name"]]["address"]
-                else:
-                    self.ds["interface"][uid]["client-ip-address"] = "none"
-
-            if self.ds["interface"][uid]["client-mac-address"] == "":
-                self.ds["interface"][uid]["client-mac-address"] = "none"
+            if len(clients) > 1:
+                port["client-ip-address"] = "multiple"
+                port["client-mac-address"] = "multiple"
+            else:
+                client = clients[0] if clients else {}
+                dhcp_client = self.ds["dhcp-client"].get(name, {})
+                port["client-ip-address"] = client.get("address") or dhcp_client.get(
+                    "address", "none"
+                )
+                port["client-mac-address"] = client.get("mac-address") or "none"
 
     # ---------------------------
     #   get_nat
@@ -1477,20 +1656,20 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
                 ],
             )
 
-            if (
+            if not self.system_stats_only and (
                 "write" not in self.ds["access"]
                 or "policy" not in self.ds["access"]
                 or "reboot" not in self.ds["access"]
             ):
-                self.ds["routerboard"].pop("current-firmware")
-                self.ds["routerboard"].pop("upgrade-firmware")
+                self.ds["routerboard"].pop("current-firmware", None)
+                self.ds["routerboard"].pop("upgrade-firmware", None)
 
     # ---------------------------
     #   get_system_health
     # ---------------------------
     def get_system_health(self) -> None:
-        """Get routerboard data from Mikrotik"""
-        if (
+        """Read hardware health when the API permits it."""
+        if not self.system_stats_only and (
             "write" not in self.ds["access"]
             or "policy" not in self.ds["access"]
             or "reboot" not in self.ds["access"]
@@ -1498,24 +1677,36 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
             return
 
         if 0 < self.major_fw_version < 7:
+            source = self.api.query(
+                "/system/health", ignore_trap=self.system_stats_only
+            )
+            if not source:
+                return
+
             self.ds["health"] = parse_api(
                 data=self.ds["health"],
-                source=self.api.query("/system/health"),
+                source=source,
                 vals=[
-                    {"name": "temperature", "default": 0},
-                    {"name": "voltage", "default": 0},
-                    {"name": "cpu-temperature", "default": 0},
-                    {"name": "power-consumption", "default": 0},
-                    {"name": "board-temperature1", "default": 0},
-                    {"name": "phy-temperature", "default": 0},
-                    {"name": "fan1-speed", "default": 0},
-                    {"name": "fan2-speed", "default": 0},
+                    {"name": name, "default": 0}
+                    for name in (
+                        "temperature",
+                        "voltage",
+                        "cpu-temperature",
+                        "power-consumption",
+                        "board-temperature1",
+                        "phy-temperature",
+                        "fan1-speed",
+                        "fan2-speed",
+                    )
+                    if name in source[0]
                 ],
             )
         elif 0 < self.major_fw_version >= 7:
             self.ds["health7"] = parse_api(
                 data=self.ds["health7"],
-                source=self.api.query("/system/health"),
+                source=self.api.query(
+                    "/system/health", ignore_trap=self.system_stats_only
+                ),
                 key="name",
                 vals=[
                     {"name": "value", "default": "unknown"},
@@ -1548,9 +1739,6 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
             ensure_vals=[
                 {"name": "uptime", "default": 0},
                 {"name": "uptime_epoch", "default": 0},
-                {"name": "clients_wired", "default": 0},
-                {"name": "clients_wireless", "default": 0},
-                {"name": "captive_authorized", "default": 0},
             ],
         )
 
@@ -1639,7 +1827,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
             "uptime_epoch" in self.ds["resource"]
             and self.rebootcheck > self.ds["resource"]["uptime_epoch"]
         ):
-            self.get_firmware_update()
+            self._firmware_due = True
 
         if "uptime_epoch" in self.ds["resource"]:
             self.rebootcheck = self.ds["resource"]["uptime_epoch"]
@@ -1647,21 +1835,76 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
     # ---------------------------
     #   get_firmware_update
     # ---------------------------
-    def get_firmware_update(self) -> None:
-        """Check for firmware update on Mikrotik"""
+    def start_firmware_checks(self) -> None:
+        """Enable firmware checks only after Home Assistant has fully started."""
+
+        @callback
+        def start_checks(_hass: HomeAssistant) -> None:
+            self._firmware_checks_started = True
+            self._schedule_firmware_check()
+
+        self.config_entry.async_on_unload(async_at_started(self.hass, start_checks))
+
+    def _schedule_firmware_check(self) -> None:
         if (
-            "write" not in self.ds["access"]
-            or "policy" not in self.ds["access"]
-            or "reboot" not in self.ds["access"]
+            not self._firmware_checks_started
+            or not self._firmware_due
+            or self._firmware_task is not None
+            or (
+                not self.system_stats_only
+                and not {"write", "policy", "reboot"}.issubset(self.ds["access"])
+            )
         ):
             return
-
-        self.execute(
-            "/system/package/update", "check-for-updates", None, None, {"duration": 10}
+        self._firmware_due = False
+        self._firmware_task = self.config_entry.async_create_background_task(
+            self.hass,
+            self._async_check_firmware(),
+            "MikroTik firmware check",
+            eager_start=False,
         )
-        self.ds["fw-update"] = parse_api(
+
+    async def _async_check_firmware(self) -> None:
+        try:
+            update = await self.hass.async_add_executor_job(self.get_firmware_update)
+            if update is not None:
+                self.ds["fw-update"] = update
+                self.async_update_listeners()
+        finally:
+            self._firmware_task = None
+
+    def get_firmware_update(self) -> dict | None:
+        """Check RouterOS updates independently of the polling connection."""
+        settings = self.config_entry.data
+        api = MikrotikAPI(
+            settings[CONF_HOST],
+            settings[CONF_USERNAME],
+            settings[CONF_PASSWORD],
+            settings[CONF_PORT],
+            settings[CONF_SSL],
+            settings[CONF_VERIFY_SSL],
+        )
+        try:
+            if self.system_stats_only:
+                self.get_access(api)
+                if not {"write", "policy", "reboot"}.issubset(self.ds["access"]):
+                    return None
+            if not api.execute(
+                "/system/package/update",
+                "check-for-updates",
+                None,
+                None,
+                {"duration": 10},
+            ):
+                return None
+            source = api.query("/system/package/update")
+        finally:
+            api.close()
+        if not source:
+            return None
+        update = parse_api(
             data={},
-            source=self.api.query("/system/package/update"),
+            source=source,
             vals=[
                 {"name": "status"},
                 {"name": "channel", "default": "unknown"},
@@ -1670,12 +1913,12 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
             ],
         )
 
-        self.ds["fw-update"]["available"] = (
-            self.ds["fw-update"].get("status") == "New version is available"
-            and self.ds["fw-update"].get("installed-version")
-            not in (None, "", "unknown")
-            and self.ds["fw-update"].get("latest-version") not in (None, "", "unknown")
+        update["available"] = (
+            update.get("status") == "New version is available"
+            and update.get("installed-version") not in (None, "", "unknown")
+            and update.get("latest-version") not in (None, "", "unknown")
         )
+        return update
 
     # ---------------------------
     #   get_ups
@@ -1900,7 +2143,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
         """Get ARP data from Mikrotik"""
         self.ds["arp"] = parse_api(
             data=self.ds["arp"],
-            source=self.api.query("/ip/arp"),
+            source=self._query_client_inventory("/ip/arp"),
             key="mac-address",
             vals=[{"name": "mac-address"}, {"name": "address"}, {"name": "interface"}],
             ensure_vals=[{"name": "bridge", "default": ""}],
@@ -1945,7 +2188,7 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
         """Get DHCP data from Mikrotik"""
         self.ds["dhcp"] = parse_api(
             data=self.ds["dhcp"],
-            source=self.api.query("/ip/dhcp-server/lease"),
+            source=self._query_client_inventory("/ip/dhcp-server/lease"),
             key="mac-address",
             vals=[
                 {"name": "mac-address"},
@@ -2073,7 +2316,9 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
         """Get CAPS-MAN hosts data from Mikrotik"""
         self.ds["capsman_hosts"] = parse_api(
             data={},
-            source=self.api.query("/caps-man/registration-table", ignore_trap=True),
+            source=self._query_client_inventory(
+                "/caps-man/registration-table", optional=True
+            ),
             key="mac-address",
             vals=[
                 {"name": "mac-address"},
@@ -2142,9 +2387,9 @@ class MikrotikCoordinator(DataUpdateCoordinator[None]):
         for wifimodule in self._wifimodules:
             self.ds["wireless_hosts"] = parse_api(
                 data=self.ds["wireless_hosts"],
-                source=self.api.query(
+                source=self._query_client_inventory(
                     f"/interface/{wifimodule}/registration-table",
-                    ignore_trap=True,
+                    optional=True,
                 ),
                 key="mac-address",
                 vals=[

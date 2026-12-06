@@ -201,10 +201,13 @@ NOTES:
 First options page:
 
 ![Integration options](https://raw.githubusercontent.com/tomaae/homeassistant-mikrotik_router/master/docs/assets/images/ui/integration_options.png)
+* **System stats and health only** is off by default. Turn it on to poll CPU, memory, disk, uptime, available hardware health readings, and RouterOS/RouterBOARD update entities for this router. Firmware checks run in the background. Interface discovery, client tracking, and other features are paused while this option is on.
+* **Skip dynamic WiFi interfaces** is on by default. RouterOS interfaces marked as dynamic WiFi are excluded from entity discovery. Physical and static interfaces are still discovered.
+* Changing these options preserves existing entity and device registry entries so you can restore their use by switching the options back.
 * "Scan interval" - Scan/refresh time in seconds. Interval changes are applied when options are saved
 * "Device tracker scan interval" - Time in seconds between active reachability checks for tracked network devices
 * "Unit of measurement" - Traffic sensor measurement (bps, Kbps, Mbps, B/s, KB/s, MB/s)
-* "Show client MAC and IP on interfaces" - Display connected IP and MAC address for devices connected to ports on router
+* **Show client MAC and IP on interfaces** is off by default. Turn it on to look up client addresses for enabled interface entities.
 * "Track network devices timeout" - Tracked devices will be marked as away after timeout (does not apply to Mikrotik wireless and caps-man)
 
 Second options page:
@@ -212,6 +215,24 @@ Second options page:
 ![Integration sensors](https://raw.githubusercontent.com/tomaae/homeassistant-mikrotik_router/master/docs/assets/images/ui/integration_options_sensors.png)
 
 Select sensors you want to use in Home Assistant.
+
+* **Interface switches** is on by default. Turn it off along with port traffic and port tracker sensors to skip interface discovery and Ethernet monitoring.
+* **Track network devices** enables newly discovered device trackers by default. Existing trackers keep their saved enable setting.
+* **Wireless client count** is off by default. Turn it on to count wireless clients from WiFi registration tables without full host discovery. Host tracking and client traffic monitoring already collect wireless client data.
+
+### Preview stale entries
+
+Run **Preview stale MikroTik cleanup** from Home Assistant's Actions tab and select a router entry. The preview lists interface entities missing from three consecutive successful interface inventories, devices with no entities, and devices that would become empty if the listed entities were removed. Failed or empty inventory reads reset the evidence. Stats-only entries and entries with interface discovery switched off do not produce stale interface candidates.
+
+The action only returns candidates. Check entity and device references before removing any records.
+
+### Automatic cleanup
+
+Enable **Automatically remove stale entries** on each router that should clean up unattended. Interface entities need three consecutive successful inventory reads showing absence. Empty devices with no linked devices can then be removed.
+
+With **Track network devices** enabled, **Days of successful observation before tracker removal** defaults to **15 days** and accepts 1–365. The integration checks the router's DHCP leases, ARP table, bridge hosts, and supported WiFi registration tables. A sighting resets a client's timer. Failed or incomplete reads and periods with tracking disabled do not add time.
+
+Automatic cleanup protects entries with direct references in local Home Assistant configuration, saved dashboards, groups, or Person settings. Leave automatic cleanup off for devices whose consumers use dynamically constructed IDs or external configuration.
 
 # Development
 

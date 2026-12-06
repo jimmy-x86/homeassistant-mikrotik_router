@@ -167,10 +167,7 @@ class MikrotikRouterBoardFWUpdate(MikrotikEntity, UpdateEntity):
     @property
     def is_on(self) -> bool:
         """Return true if device is on."""
-        return (
-            self.data["routerboard"]["current-firmware"]
-            != self.data["routerboard"]["upgrade-firmware"]
-        )
+        return self._data["current-firmware"] != self._data["upgrade-firmware"]
 
     @property
     def installed_version(self) -> str:

@@ -12,7 +12,8 @@ from homeassistant.components.sensor import (
     DOMAIN as SENSOR_DOMAIN,
     SensorDeviceClass,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, service
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.typing import ConfigType
@@ -29,7 +30,8 @@ from homeassistant.const import (
 )
 from homeassistant.util import slugify
 
-from .const import PLATFORMS, DOMAIN, DEFAULT_VERIFY_SSL
+from .const import DOMAIN, DEFAULT_VERIFY_SSL
+from .cleanup import async_cleanup_preview
 from .coordinator import (
     MikrotikConfigEntry,
     MikrotikData,
@@ -65,6 +67,26 @@ _LOGGER = logging.getLogger(__name__)
 # ---------------------------
 async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     """Set up the Mikrotik Router integration."""
+
+    async def preview_stale_cleanup(call: ServiceCall) -> dict:
+        entry = hass.config_entries.async_get_entry(call.data["config_entry_id"])
+        if entry is None or entry.domain != DOMAIN or entry.state.value != "loaded":
+            raise ServiceValidationError(
+                "Select a loaded MikroTik Router config entry."
+            )
+        return async_cleanup_preview(
+            hass, entry.entry_id, entry.runtime_data.data_coordinator
+        )
+
+    service.async_register_admin_service(
+        hass,
+        DOMAIN,
+        "preview_stale_cleanup",
+        preview_stale_cleanup,
+        schema=vol.Schema({vol.Required("config_entry_id"): cv.string}),
+        supports_response=SupportsResponse.ONLY,
+    )
+
     registered_services = set()
     for entity_domain, entity_services in ENTITY_SERVICES.items():
         for service_name, schema, func in entity_services:
@@ -94,42 +116,45 @@ async def async_setup_entry(
     coordinator = MikrotikCoordinator(hass, config_entry)
     await coordinator.async_config_entry_first_refresh()
     _async_update_router_unique_id(hass, config_entry, coordinator)
-    _async_setup_router_device(hass, config_entry, coordinator)
-    coordinatorTracker = MikrotikTrackerCoordinator(hass, config_entry, coordinator)
-    await coordinatorTracker.async_config_entry_first_refresh()
-    config_entry.runtime_data = MikrotikData(
+
+    tracker_coordinator = None
+    if not coordinator.system_stats_only and coordinator.option_track_network_hosts:
+        tracker_coordinator = MikrotikTrackerCoordinator(
+            hass, config_entry, coordinator
+        )
+        tracker_coordinator.async_set_updated_data(
+            {
+                "host": coordinator.ds["host"],
+                "routerboard": coordinator.ds["routerboard"],
+            }
+        )
+
+    runtime_data = config_entry.runtime_data = MikrotikData(
         data_coordinator=coordinator,
-        tracker_coordinator=coordinatorTracker,
+        tracker_coordinator=tracker_coordinator,
     )
 
-    await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
+    # Let the system sensors register the router before platforms that link devices to it.
+    await hass.config_entries.async_forward_entry_setups(
+        config_entry, (Platform.SENSOR,)
+    )
+    other_platforms = runtime_data.platforms[1:]
+    if other_platforms:
+        await hass.config_entries.async_forward_entry_setups(
+            config_entry, other_platforms
+        )
 
     config_entry.async_on_unload(config_entry.add_update_listener(async_reload_entry))
+    coordinator.start_firmware_checks()
+    if tracker_coordinator is not None:
+        config_entry.async_create_background_task(
+            hass,
+            tracker_coordinator.async_request_refresh(),
+            "MikroTik initial host reachability",
+            eager_start=False,
+        )
 
     return True
-
-
-# ---------------------------
-#   _async_setup_router_device
-# ---------------------------
-def _async_setup_router_device(
-    hass: HomeAssistant,
-    config_entry: MikrotikConfigEntry,
-    coordinator: MikrotikCoordinator,
-) -> None:
-    """Set up the router device before its child devices."""
-    serial_number = f"{coordinator.data['routerboard']['serial-number']}"
-    protocol = "https" if config_entry.data[CONF_SSL] else "http"
-    device_registry.async_get(hass).async_get_or_create(
-        config_entry_id=config_entry.entry_id,
-        connections={(DOMAIN, serial_number)},
-        identifiers={(DOMAIN, serial_number)},
-        name=f"{config_entry.data[CONF_NAME]} {coordinator.data['resource']['board-name']}",
-        model=f"{coordinator.data['resource']['board-name']}",
-        manufacturer=f"{coordinator.data['resource']['platform']}",
-        sw_version=f"{coordinator.data['resource']['version']}",
-        configuration_url=f"{protocol}://{config_entry.data[CONF_HOST]}",
-    )
 
 
 # ---------------------------
@@ -184,7 +209,9 @@ async def async_unload_entry(
     hass: HomeAssistant, config_entry: MikrotikConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
+    return await hass.config_entries.async_unload_platforms(
+        config_entry, config_entry.runtime_data.platforms
+    )
 
 
 # ---------------------------

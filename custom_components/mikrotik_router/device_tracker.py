@@ -105,6 +105,19 @@ class MikrotikHostDeviceTracker(MikrotikDeviceTracker):
     """Representation of a network device."""
 
     @property
+    def entity_registry_enabled_default(self) -> bool:
+        """Enable new trackers when network device tracking is selected."""
+        return self.option_track_network_hosts
+
+    @property
+    def available(self) -> bool:
+        """Keep clients unavailable until their presence can be determined."""
+        return super().available and (
+            self._data["source"] in ("capsman", "wireless")
+            or self._data.get("presence_probed", False)
+        )
+
+    @property
     def option_track_network_hosts(self):
         """Config entry option to not track ARP."""
         return self._config_entry.options.get(CONF_TRACK_HOSTS, DEFAULT_TRACK_HOSTS)

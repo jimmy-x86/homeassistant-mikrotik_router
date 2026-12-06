@@ -9,9 +9,12 @@ from typing import Any, Callable, TypeVar
 from homeassistant.const import ATTR_ATTRIBUTION, CONF_NAME, CONF_HOST, CONF_SSL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import device_registry
+from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.entity import DeviceInfo, Entity
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import (
+    MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY,
+    AddEntitiesCallback,
+)
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
@@ -24,8 +27,12 @@ from .const import (
     DEFAULT_TRACK_HOSTS,
     CONF_SENSOR_PORT_TRACKER,
     DEFAULT_SENSOR_PORT_TRACKER,
+    CONF_SENSOR_PORT_SWITCH,
+    DEFAULT_SENSOR_PORT_SWITCH,
     CONF_SENSOR_NETWATCH_TRACKER,
     DEFAULT_SENSOR_NETWATCH_TRACKER,
+    CONF_SKIP_DYNAMIC_WIFI,
+    DEFAULT_SKIP_DYNAMIC_WIFI,
 )
 from .coordinator import (
     MikrotikConfigEntry,
@@ -37,8 +44,31 @@ from .helper import format_attribute
 
 _LOGGER = getLogger(__name__)
 
+_WIFI_INTERFACE_TYPES = {"wlan", "wifi", "wifiwave2", "cap"}
 
-def _skip_sensor(config_entry, entity_description, data, uid) -> bool:
+
+def _skip_dynamic_wifi(config_entry, data_path, interface) -> bool:
+    """Return whether a dynamic WiFi interface should be hidden."""
+    return (
+        data_path == "interface"
+        and interface.get("dynamic", False)
+        and interface.get("type") in _WIFI_INTERFACE_TYPES
+        and config_entry.options.get(CONF_SKIP_DYNAMIC_WIFI, DEFAULT_SKIP_DYNAMIC_WIFI)
+    )
+
+
+def _skip_entity(config_entry, entity_description, data, uid) -> bool:
+    if _skip_dynamic_wifi(config_entry, entity_description.data_path, data[uid]):
+        return True
+
+    if (
+        entity_description.func == "MikrotikPortSwitch"
+        and not config_entry.options.get(
+            CONF_SENSOR_PORT_SWITCH, DEFAULT_SENSOR_PORT_SWITCH
+        )
+    ):
+        return True
+
     # Sensors
     if (
         entity_description.func == "MikrotikInterfaceTrafficSensor"
@@ -107,6 +137,8 @@ async def async_add_entities(
     if coordinator is None:
         coordinator = config_entry.runtime_data.data_coordinator
 
+    data_coordinator = getattr(coordinator, "coordinator", coordinator)
+    automatic_cleanup = getattr(data_coordinator, "_auto_cleanup", None)
     known_unique_ids = set()
 
     @callback
@@ -130,7 +162,7 @@ async def async_add_entities(
                 uids = tuple(data)
 
             for uid in uids:
-                if uid is not None and _skip_sensor(
+                if uid is not None and _skip_entity(
                     config_entry, entity_description, data, uid
                 ):
                     continue
@@ -138,6 +170,10 @@ async def async_add_entities(
                 obj = dispatcher[entity_description.func](
                     coordinator, entity_description, uid
                 )
+                if automatic_cleanup and obj.unique_id in automatic_cleanup.retired:
+                    if not automatic_cleanup.allow_rediscovery(obj.unique_id):
+                        continue
+                    known_unique_ids.discard(obj.unique_id)
                 if obj.unique_id in known_unique_ids:
                     continue
 
@@ -245,7 +281,9 @@ class MikrotikEntity(CoordinatorEntity[_MikrotikCoordinatorT], Entity):
             return False
 
         if self._uid:
-            return self._uid in data
+            return self._uid in data and not _skip_dynamic_wifi(
+                self._config_entry, self.entity_description.data_path, data[self._uid]
+            )
 
         return data.get(self.entity_description.data_attribute) is not None
 
@@ -285,8 +323,24 @@ class MikrotikEntity(CoordinatorEntity[_MikrotikCoordinatorT], Entity):
         return f"{self._inst.lower()}-{self.entity_description.key}"
 
     @property
-    def device_info(self) -> DeviceInfo:
+    def device_info(self) -> DeviceInfo | None:
         """Return a description for device registry."""
+        registry = entity_registry.async_get(self.hass)
+        # Core checks its enabled-entity limit after resolving device_info.
+        # Avoid creating a device for an entity that Core is about to reject.
+        if (
+            self.entity_registry_enabled_default
+            and registry.entities.get_enabled_count_for_config_entry_id(
+                self._config_entry.entry_id
+            )
+            >= MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY
+            and registry.async_get_entity_id(
+                self.platform.domain, DOMAIN, self.unique_id
+            )
+            is None
+        ):
+            return None
+
         dev_connection = DOMAIN
         dev_connection_value = self.entity_description.data_reference
         dev_group = self.entity_description.ha_group

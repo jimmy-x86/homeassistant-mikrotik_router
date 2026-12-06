@@ -91,6 +91,15 @@ class MikrotikAPI:
     # ---------------------------
     #   disconnect
     # ---------------------------
+    def close(self) -> None:
+        """Close a dedicated API session after its final operation."""
+        with self.lock:
+            connection = self._connection
+            self._connection = None
+            self._connected = False
+            if connection is not None:
+                connection.close()
+
     def disconnect(self, location="unknown", error=None):
         """Disconnect from Mikrotik device."""
         if not error:
@@ -315,6 +324,8 @@ class MikrotikAPI:
         args=None,
         return_list=True,
         ignore_trap=False,
+        preserve_empty=False,
+        missing_is_empty=False,
     ) -> Optional(list):
         """Retrieve data from Mikrotik API."""
         """Returns generator object, unless return_list passed as True"""
@@ -352,6 +363,11 @@ class MikrotikAPI:
                 if ignore_trap:
                     _LOGGER.debug("Optional API query %s unavailable: %s", path, e)
                     self.lock.release()
+                    if missing_is_empty and any(
+                        text in str(e).lower()
+                        for text in ("no such command", "no such menu")
+                    ):
+                        return []
                     return None
 
                 self.disconnect(f"building list for path {path}", e)
@@ -386,7 +402,7 @@ class MikrotikAPI:
                 return None
 
         self.lock.release()
-        return response or None
+        return response if preserve_empty else response or None
 
     # ---------------------------
     #   set_value
